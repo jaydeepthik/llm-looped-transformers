@@ -1,0 +1,158 @@
+"""CLI entrypoint for v0 baseline evaluation and systems benchmarking."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+# Keep all Hugging Face hub, tokenizer, and dataset downloads inside the working directory.
+_LOCAL_HF_HOME = (Path.cwd() / ".hf_cache").resolve()
+os.environ.setdefault("HF_HOME", str(_LOCAL_HF_HOME))
+os.environ.setdefault("HF_DATASETS_CACHE", str(_LOCAL_HF_HOME / "datasets"))
+
+import torch
+
+from looped_llm.bench.metrics import benchmark_generation
+from looped_llm.config import RunConfig, load_config
+from looped_llm.device import get_device_info, resolve_device, resolve_dtype
+from looped_llm.eval.perplexity import evaluate_wikitext2
+from looped_llm.eval.reasoning import evaluate_arc_challenge, evaluate_gsm8k
+from looped_llm.eval.synthetic import evaluate_synthetic_suite
+from looped_llm.loader import inspect_model_architecture, load_model_and_tokenizer
+
+
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description="Run v0 baseline model evaluation & benchmarks.")
+    parser.add_argument("--config", type=str, default="configs/smollm2_135m_mac.yaml")
+    parser.add_argument("--model", type=str, default=None, help="Override model name.")
+    parser.add_argument("--device", type=str, default=None, help="Override device (auto/mps/cuda/cpu).")
+    parser.add_argument("--dtype", type=str, default=None, help="Override dtype (auto/fp16/bf16/fp32).")
+    parser.add_argument("--cache-dir", type=str, default=None, help="Local directory to store HF models.")
+    parser.add_argument("--skip-hf-datasets", action="store_true", help="Run only synthetic + speed benchmarks.")
+    parser.add_argument("--output-json", type=str, default=None, help="Explicit output JSON path.")
+    return parser.parse_args()
+
+
+def apply_overrides(cfg: RunConfig, args: argparse.Namespace) -> RunConfig:
+    if args.model:
+        cfg.model.name = args.model
+    if args.device:
+        cfg.model.device = args.device
+    if args.dtype:
+        cfg.model.dtype = args.dtype
+    if args.cache_dir is not None:
+        cfg.model.cache_dir = args.cache_dir
+    if args.skip_hf_datasets:
+        cfg.eval.run_wikitext = False
+        cfg.eval.run_arc = False
+        cfg.eval.run_gsm8k = False
+    return cfg
+
+
+def main() -> None:
+    args = parse_args()
+    cfg = apply_overrides(load_config(args.config), args)
+
+    torch.manual_seed(cfg.seed)
+    device = resolve_device(cfg.model.device)
+    dtype = resolve_dtype(cfg.model.dtype, device)
+    dev_info = get_device_info(device, dtype)
+
+    print(f"[v0] Run: {cfg.run_name}")
+    print(f"[v0] Device: {dev_info}")
+    print(f"[v0] Loading model: {cfg.model.name}")
+
+    model, tokenizer = load_model_and_tokenizer(
+        model_name=cfg.model.name,
+        device=device,
+        dtype=dtype,
+        attn_implementation=cfg.model.attn_implementation,
+        trust_remote_code=cfg.model.trust_remote_code,
+        cache_dir=cfg.model.cache_dir,
+    )
+    arch = inspect_model_architecture(model)
+    print(f"[v0] Architecture: {arch}")
+
+    results: dict[str, Any] = {
+        "version": "v0",
+        "timestamp_utc": datetime.now(timezone.utc).isoformat(),
+        "run_name": cfg.run_name,
+        "config": cfg.to_dict(),
+        "environment": dev_info,
+        "architecture": arch,
+        "eval": {},
+        "bench": {},
+    }
+
+    if cfg.eval.run_synthetic:
+        print("[v0] Running synthetic depth-sensitivity suite...")
+        results["eval"]["synthetic"] = evaluate_synthetic_suite(
+            model=model,
+            tokenizer=tokenizer,
+            device=device,
+            depths=cfg.eval.synthetic_depths,
+            samples_per_depth=cfg.eval.synthetic_samples_per_depth,
+            seed=cfg.seed,
+        )
+
+    if cfg.eval.run_wikitext:
+        print("[v0] Evaluating WikiText-2 perplexity...")
+        results["eval"]["wikitext2"] = evaluate_wikitext2(
+            model=model,
+            tokenizer=tokenizer,
+            device=device,
+            max_samples=cfg.eval.wikitext_max_samples,
+            seq_len=cfg.eval.wikitext_seq_len,
+            cache_dir=cfg.eval.dataset_cache_dir,
+        )
+
+    if cfg.eval.run_arc:
+        print("[v0] Evaluating ARC-Challenge...")
+        results["eval"]["arc_challenge"] = evaluate_arc_challenge(
+            model=model,
+            tokenizer=tokenizer,
+            device=device,
+            max_samples=cfg.eval.arc_max_samples,
+            cache_dir=cfg.eval.dataset_cache_dir,
+        )
+
+    if cfg.eval.run_gsm8k:
+        print("[v0] Evaluating GSM8K...")
+        results["eval"]["gsm8k"] = evaluate_gsm8k(
+            model=model,
+            tokenizer=tokenizer,
+            device=device,
+            max_samples=cfg.eval.gsm8k_max_samples,
+            max_new_tokens=cfg.eval.gsm8k_max_new_tokens,
+            cache_dir=cfg.eval.dataset_cache_dir,
+        )
+
+    print("[v0] Running prefill/decode throughput & memory benchmark...")
+    results["bench"]["generation_cached"] = benchmark_generation(
+        model=model,
+        device=device,
+        prompt_len=cfg.bench.prompt_len,
+        gen_len=cfg.bench.gen_len,
+        warmup_runs=cfg.bench.warmup_runs,
+        timed_runs=cfg.bench.timed_runs,
+        use_cache=True,
+    )
+
+    out_path = (
+        Path(args.output_json)
+        if args.output_json
+        else Path("results/v0") / f"{cfg.run_name}.json"
+    )
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.write_text(json.dumps(results, indent=2), encoding="utf-8")
+
+    print(f"\n[v0] Saved results -> {out_path}")
+    print(json.dumps({"eval": results["eval"], "bench": results["bench"]}, indent=2))
+
+
+if __name__ == "__main__":
+    main()

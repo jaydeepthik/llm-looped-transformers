@@ -1,0 +1,29 @@
+# Mac M3 (16 GB) - Fast Sandbox Config
+run_name: smollm2_135m_mac_v0
+seed: 42
+
+model:
+  name: HuggingFaceTB/SmolLM2-135M
+  device: auto         # resolves to mps on Mac, cuda on Colab, cpu otherwise
+  dtype: auto          # resolves to fp16 on MPS/T4, bf16 on Ampere+, fp32 on CPU
+  attn_implementation: sdpa
+  cache_dir: models
+
+eval:
+  dataset_cache_dir: .hf_cache/datasets
+  run_wikitext: true
+  wikitext_max_samples: 64
+  wikitext_seq_len: 256
+  run_synthetic: true
+  synthetic_samples_per_depth: 40
+  synthetic_depths: [1, 2, 4, 6]
+  run_arc: true
+  arc_max_samples: 50
+  run_gsm8k: false     # base 135M is not math-tuned; enable if desired
+  gsm8k_max_samples: 20
+
+bench:
+  prompt_len: 128
+  gen_len: 64
+  warmup_runs: 1
+  timed_runs: 3

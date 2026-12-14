@@ -1,0 +1,30 @@
+# Google Colab (T4 15GB / L4 / A100) - Primary Target Config
+run_name: qwen3_0.6b_colab_v0
+seed: 42
+
+model:
+  name: Qwen/Qwen3-0.6B
+  device: auto
+  dtype: auto
+  attn_implementation: sdpa
+  cache_dir: models
+
+eval:
+  dataset_cache_dir: .hf_cache/datasets
+  run_wikitext: true
+  wikitext_max_samples: 128
+  wikitext_seq_len: 512
+  run_synthetic: true
+  synthetic_samples_per_depth: 100
+  synthetic_depths: [1, 2, 4, 6, 8]
+  run_arc: true
+  arc_max_samples: 250
+  run_gsm8k: true
+  gsm8k_max_samples: 100
+  gsm8k_max_new_tokens: 256
+
+bench:
+  prompt_len: 256
+  gen_len: 128
+  warmup_runs: 2
+  timed_runs: 5
