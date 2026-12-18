@@ -32,4 +32,4 @@ Google Colab (`Qwen/Qwen3-0.6B`):
 uv run python scripts/run_baseline.py --config configs/qwen3_0.6b_colab.yaml
 ```
 
-Results are saved as JSON under `results/v0/` for direct comparison with upcoming looped versions (`v1`–`v4`).
+Results and per-example JSONL traces are saved per model under `results/<model_slug>/v0/` (for example `results/Qwen__Qwen3-0.6B/v0/qwen3_0.6b_mac_v0.json` and `traces/qwen3_0.6b_mac_v0.jsonl`) for direct comparison with upcoming looped versions (`v1`–`v4`).

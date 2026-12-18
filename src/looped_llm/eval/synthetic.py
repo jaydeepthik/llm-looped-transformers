@@ -14,6 +14,7 @@ import torch
 from transformers import PreTrainedModel, PreTrainedTokenizerBase
 
 from looped_llm.eval.scoring import score_choices
+from looped_llm.traces import TraceLogger
 
 DIGIT_CHOICES = [str(d) for d in range(10)]
 
@@ -106,6 +107,7 @@ def evaluate_synthetic_suite(
     depths: Sequence[int] = (1, 2, 4, 6),
     samples_per_depth: int = 40,
     seed: int = 42,
+    tracer: TraceLogger | None = None,
 ) -> dict[str, Any]:
     """Evaluate variable tracking and modular addition across hop depths."""
     results: dict[str, Any] = {
@@ -124,8 +126,8 @@ def evaluate_synthetic_suite(
         for depth in depths:
             examples = gen_fn(depth=depth, num_samples=samples_per_depth, seed=seed)
             correct = 0
-            for ex in examples:
-                pred_idx, _ = score_choices(
+            for idx, ex in enumerate(examples):
+                pred_idx, scores = score_choices(
                     model=model,
                     tokenizer=tokenizer,
                     prompt=ex.prompt,
@@ -133,8 +135,25 @@ def evaluate_synthetic_suite(
                     device=device,
                     length_normalize=False,
                 )
-                if DIGIT_CHOICES[pred_idx] == ex.answer:
+                pred_digit = DIGIT_CHOICES[pred_idx]
+                is_correct = pred_digit == ex.answer
+                if is_correct:
                     correct += 1
+                if tracer is not None:
+                    tracer.log(
+                        f"synthetic_{task_name}",
+                        {
+                            "index": idx,
+                            "depth": depth,
+                            "prompt": ex.prompt,
+                            "gold": ex.answer,
+                            "pred": pred_digit,
+                            "correct": is_correct,
+                            "digit_scores": {
+                                d: round(s, 4) for d, s in zip(DIGIT_CHOICES, scores)
+                            },
+                        },
+                    )
             acc = correct / len(examples)
             results[task_name][f"depth_{depth}"] = {
                 "accuracy": round(acc, 4),

@@ -23,6 +23,7 @@ from looped_llm.eval.perplexity import evaluate_wikitext2
 from looped_llm.eval.reasoning import evaluate_arc_challenge, evaluate_gsm8k
 from looped_llm.eval.synthetic import evaluate_synthetic_suite
 from looped_llm.loader import inspect_model_architecture, load_model_and_tokenizer
+from looped_llm.traces import TraceLogger, build_run_output_dir
 
 
 def parse_args() -> argparse.Namespace:
@@ -32,6 +33,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--device", type=str, default=None, help="Override device (auto/mps/cuda/cpu).")
     parser.add_argument("--dtype", type=str, default=None, help="Override dtype (auto/fp16/bf16/fp32).")
     parser.add_argument("--cache-dir", type=str, default=None, help="Local directory to store HF models.")
+    parser.add_argument("--results-dir", type=str, default=None, help="Base directory for per-model results.")
+    parser.add_argument("--no-traces", action="store_true", help="Disable per-example JSONL trace logging.")
     parser.add_argument("--skip-hf-datasets", action="store_true", help="Run only synthetic + speed benchmarks.")
     parser.add_argument("--output-json", type=str, default=None, help="Explicit output JSON path.")
     return parser.parse_args()
@@ -46,6 +49,10 @@ def apply_overrides(cfg: RunConfig, args: argparse.Namespace) -> RunConfig:
         cfg.model.dtype = args.dtype
     if args.cache_dir is not None:
         cfg.model.cache_dir = args.cache_dir
+    if args.results_dir is not None:
+        cfg.results_dir = args.results_dir
+    if args.no_traces:
+        cfg.eval.save_traces = False
     if args.skip_hf_datasets:
         cfg.eval.run_wikitext = False
         cfg.eval.run_arc = False
@@ -77,10 +84,15 @@ def main() -> None:
     arch = inspect_model_architecture(model)
     print(f"[v0] Architecture: {arch}")
 
+    run_dir = build_run_output_dir(cfg.results_dir, cfg.model.name, version="v0")
+    out_path = Path(args.output_json) if args.output_json else run_dir / f"{cfg.run_name}.json"
+    trace_path = (out_path.parent / "traces" / f"{out_path.stem}.jsonl") if cfg.eval.save_traces else None
+
     results: dict[str, Any] = {
         "version": "v0",
         "timestamp_utc": datetime.now(timezone.utc).isoformat(),
         "run_name": cfg.run_name,
+        "trace_file": str(trace_path) if trace_path is not None else None,
         "config": cfg.to_dict(),
         "environment": dev_info,
         "architecture": arch,
@@ -88,48 +100,54 @@ def main() -> None:
         "bench": {},
     }
 
-    if cfg.eval.run_synthetic:
-        print("[v0] Running synthetic depth-sensitivity suite...")
-        results["eval"]["synthetic"] = evaluate_synthetic_suite(
-            model=model,
-            tokenizer=tokenizer,
-            device=device,
-            depths=cfg.eval.synthetic_depths,
-            samples_per_depth=cfg.eval.synthetic_samples_per_depth,
-            seed=cfg.seed,
-        )
+    with TraceLogger(trace_path, enabled=cfg.eval.save_traces) as tracer:
+        if cfg.eval.run_synthetic:
+            print("[v0] Running synthetic depth-sensitivity suite...")
+            results["eval"]["synthetic"] = evaluate_synthetic_suite(
+                model=model,
+                tokenizer=tokenizer,
+                device=device,
+                depths=cfg.eval.synthetic_depths,
+                samples_per_depth=cfg.eval.synthetic_samples_per_depth,
+                seed=cfg.seed,
+                tracer=tracer,
+            )
 
-    if cfg.eval.run_wikitext:
-        print("[v0] Evaluating WikiText-2 perplexity...")
-        results["eval"]["wikitext2"] = evaluate_wikitext2(
-            model=model,
-            tokenizer=tokenizer,
-            device=device,
-            max_samples=cfg.eval.wikitext_max_samples,
-            seq_len=cfg.eval.wikitext_seq_len,
-            cache_dir=cfg.eval.dataset_cache_dir,
-        )
+        if cfg.eval.run_wikitext:
+            print("[v0] Evaluating WikiText-2 perplexity...")
+            results["eval"]["wikitext2"] = evaluate_wikitext2(
+                model=model,
+                tokenizer=tokenizer,
+                device=device,
+                max_samples=cfg.eval.wikitext_max_samples,
+                seq_len=cfg.eval.wikitext_seq_len,
+                cache_dir=cfg.eval.dataset_cache_dir,
+            )
 
-    if cfg.eval.run_arc:
-        print("[v0] Evaluating ARC-Challenge...")
-        results["eval"]["arc_challenge"] = evaluate_arc_challenge(
-            model=model,
-            tokenizer=tokenizer,
-            device=device,
-            max_samples=cfg.eval.arc_max_samples,
-            cache_dir=cfg.eval.dataset_cache_dir,
-        )
+        if cfg.eval.run_arc:
+            print("[v0] Evaluating ARC-Challenge...")
+            results["eval"]["arc_challenge"] = evaluate_arc_challenge(
+                model=model,
+                tokenizer=tokenizer,
+                device=device,
+                max_samples=cfg.eval.arc_max_samples,
+                cache_dir=cfg.eval.dataset_cache_dir,
+                tracer=tracer,
+            )
 
-    if cfg.eval.run_gsm8k:
-        print("[v0] Evaluating GSM8K...")
-        results["eval"]["gsm8k"] = evaluate_gsm8k(
-            model=model,
-            tokenizer=tokenizer,
-            device=device,
-            max_samples=cfg.eval.gsm8k_max_samples,
-            max_new_tokens=cfg.eval.gsm8k_max_new_tokens,
-            cache_dir=cfg.eval.dataset_cache_dir,
-        )
+        if cfg.eval.run_gsm8k:
+            print("[v0] Evaluating GSM8K...")
+            results["eval"]["gsm8k"] = evaluate_gsm8k(
+                model=model,
+                tokenizer=tokenizer,
+                device=device,
+                max_samples=cfg.eval.gsm8k_max_samples,
+                max_new_tokens=cfg.eval.gsm8k_max_new_tokens,
+                cache_dir=cfg.eval.dataset_cache_dir,
+                tracer=tracer,
+            )
+
+        results["trace_count"] = tracer.count
 
     print("[v0] Running prefill/decode throughput & memory benchmark...")
     results["bench"]["generation_cached"] = benchmark_generation(
@@ -142,15 +160,12 @@ def main() -> None:
         use_cache=True,
     )
 
-    out_path = (
-        Path(args.output_json)
-        if args.output_json
-        else Path("results/v0") / f"{cfg.run_name}.json"
-    )
     out_path.parent.mkdir(parents=True, exist_ok=True)
     out_path.write_text(json.dumps(results, indent=2), encoding="utf-8")
 
     print(f"\n[v0] Saved results -> {out_path}")
+    if trace_path is not None:
+        print(f"[v0] Saved traces ({results['trace_count']} rows) -> {trace_path}")
     print(json.dumps({"eval": results["eval"], "bench": results["bench"]}, indent=2))
 
 

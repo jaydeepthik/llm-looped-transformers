@@ -33,6 +33,7 @@ class EvalConfig:
     gsm8k_max_samples: int = 20
     gsm8k_max_new_tokens: int = 256
     dataset_cache_dir: str | None = ".hf_cache/datasets"
+    save_traces: bool = True
 
 
 def ensure_cache_dir(cache_dir: str | Path | None) -> str | None:
@@ -56,6 +57,7 @@ class BenchConfig:
 class RunConfig:
     run_name: str = "baseline_v0"
     seed: int = 42
+    results_dir: str = "results"
     model: ModelConfig = field(default_factory=ModelConfig)
     eval: EvalConfig = field(default_factory=EvalConfig)
     bench: BenchConfig = field(default_factory=BenchConfig)
@@ -70,6 +72,7 @@ def load_config(path: str | Path) -> RunConfig:
     return RunConfig(
         run_name=raw.get("run_name", "baseline_v0"),
         seed=int(raw.get("seed", 42)),
+        results_dir=raw.get("results_dir", "results"),
         model=ModelConfig(**(raw.get("model") or {})),
         eval=EvalConfig(**(raw.get("eval") or {})),
         bench=BenchConfig(**(raw.get("bench") or {})),

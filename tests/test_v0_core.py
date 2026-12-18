@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+import json
 
 import pytest
 import torch
@@ -19,6 +20,7 @@ from looped_llm.eval.synthetic import (
     generate_variable_tracking_examples,
 )
 from looped_llm.loader import inspect_model_architecture
+from looped_llm.traces import TraceLogger, build_run_output_dir, model_slug
 
 
 class _CharTokenizer:
@@ -127,3 +129,20 @@ def test_tiny_qwen3_eval_and_benchmark_offline() -> None:
     )
     assert bench["prefill_tok_per_sec"] > 0
     assert bench["decode_tok_per_sec"] > 0
+
+
+def test_per_model_output_dir_and_trace_logger(tmp_path: Path) -> None:
+    assert model_slug("Qwen/Qwen3-0.6B") == "Qwen__Qwen3-0.6B"
+    out_dir = build_run_output_dir(tmp_path, "Qwen/Qwen3-0.6B", version="v0")
+    assert out_dir == tmp_path / "Qwen__Qwen3-0.6B" / "v0"
+    assert out_dir.is_dir()
+
+    trace_path = out_dir / "traces" / "sample.jsonl"
+    with TraceLogger(trace_path, enabled=True) as tracer:
+        tracer.log("gsm8k", {"index": 0, "gold": "42", "pred": "42", "correct": True})
+        assert tracer.count == 1
+
+    rows = [json.loads(line) for line in trace_path.read_text(encoding="utf-8").splitlines()]
+    assert len(rows) == 1
+    assert rows[0]["task"] == "gsm8k"
+    assert rows[0]["correct"] is True

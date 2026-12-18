@@ -12,6 +12,7 @@ from transformers import PreTrainedModel, PreTrainedTokenizerBase
 
 from looped_llm.config import ensure_cache_dir
 from looped_llm.eval.scoring import score_choices
+from looped_llm.traces import TraceLogger
 
 _ANSWER_KEY_MAP = {"1": 0, "2": 1, "3": 2, "4": 3, "A": 0, "B": 1, "C": 2, "D": 3, "E": 4}
 
@@ -51,6 +52,7 @@ def evaluate_arc_challenge(
     device: torch.device,
     max_samples: int = 100,
     cache_dir: str | Path | None = ".hf_cache/datasets",
+    tracer: TraceLogger | None = None,
 ) -> dict[str, Any]:
     """Evaluate ARC-Challenge using length-normalized choice log-likelihood."""
     from datasets import load_dataset
@@ -66,7 +68,7 @@ def evaluate_arc_challenge(
 
     correct = 0
     total = 0
-    for row in tqdm(ds, desc="ARC-Challenge", leave=False):
+    for idx, row in enumerate(tqdm(ds, desc="ARC-Challenge", leave=False)):
         labels = row["choices"]["label"]
         texts = row["choices"]["text"]
         answer_key = row["answerKey"].strip()
@@ -79,7 +81,7 @@ def evaluate_arc_challenge(
 
         prompt = f"Question: {row['question'].strip()}\nAnswer:"
         choices = [f" {c.strip()}" for c in texts]
-        pred_idx, _ = score_choices(
+        pred_idx, scores = score_choices(
             model=model,
             tokenizer=tokenizer,
             prompt=prompt,
@@ -87,9 +89,24 @@ def evaluate_arc_challenge(
             device=device,
             length_normalize=True,
         )
-        if pred_idx == gold_idx:
+        is_correct = pred_idx == gold_idx
+        if is_correct:
             correct += 1
         total += 1
+        if tracer is not None:
+            tracer.log(
+                "arc_challenge",
+                {
+                    "index": idx,
+                    "question": row["question"].strip(),
+                    "labels": labels,
+                    "choices": texts,
+                    "gold_idx": gold_idx,
+                    "pred_idx": pred_idx,
+                    "correct": is_correct,
+                    "scores": [round(s, 4) for s in scores],
+                },
+            )
 
     return {
         "dataset": "allenai/ai2_arc:ARC-Challenge:test",
@@ -107,6 +124,7 @@ def evaluate_gsm8k(
     max_samples: int = 50,
     max_new_tokens: int = 256,
     cache_dir: str | Path | None = ".hf_cache/datasets",
+    tracer: TraceLogger | None = None,
 ) -> dict[str, Any]:
     """Evaluate GSM8K via greedy generation and numeric answer extraction."""
     from datasets import load_dataset
@@ -122,7 +140,7 @@ def evaluate_gsm8k(
 
     correct = 0
     total = 0
-    for row in tqdm(ds, desc="GSM8K", leave=False):
+    for idx, row in enumerate(tqdm(ds, desc="GSM8K", leave=False)):
         gold = extract_numeric_answer(row["answer"])
         if gold is None:
             continue
@@ -155,11 +173,36 @@ def evaluate_gsm8k(
             do_sample=False,
             pad_token_id=tokenizer.pad_token_id,
         )
-        gen_text = tokenizer.decode(out_ids[0, prompt_len:], skip_special_tokens=True)
+        gen_ids = out_ids[0, prompt_len:]
+        num_generated = int(gen_ids.numel())
+        gen_text = tokenizer.decode(gen_ids, skip_special_tokens=True)
         pred = extract_numeric_answer(gen_text)
-        if pred == gold:
+        is_correct = pred == gold
+        if is_correct:
             correct += 1
         total += 1
+        if tracer is not None:
+            eos_id = tokenizer.eos_token_id
+            ended_with_eos = bool(num_generated > 0 and eos_id is not None and int(gen_ids[-1].item()) == eos_id)
+            raw_gen_with_special = tokenizer.decode(gen_ids, skip_special_tokens=False)
+            complete_response = tokenizer.decode(out_ids[0], skip_special_tokens=False)
+            tracer.log(
+                "gsm8k",
+                {
+                    "index": idx,
+                    "question": row["question"].strip(),
+                    "prompt": formatted,
+                    "gold": gold,
+                    "pred": pred,
+                    "correct": is_correct,
+                    "num_generated_tokens": num_generated,
+                    "hit_max_tokens": num_generated >= max_new_tokens and not ended_with_eos,
+                    "raw_generation": gen_text,
+                    "raw_generation_with_special_tokens": raw_gen_with_special,
+                    "complete_response": complete_response,
+                    "gold_solution": row["answer"],
+                },
+            )
 
     return {
         "dataset": "openai/gsm8k:main:test",
