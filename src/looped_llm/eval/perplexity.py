@@ -8,6 +8,7 @@ from typing import Any
 
 import torch
 import torch.nn.functional as F
+from tqdm import tqdm
 from transformers import PreTrainedModel, PreTrainedTokenizerBase
 
 from looped_llm.config import ensure_cache_dir
@@ -23,7 +24,7 @@ def evaluate_token_chunks_perplexity(
     total_nll = 0.0
     total_tokens = 0
 
-    for chunk in chunks:
+    for chunk in tqdm(chunks, desc="WikiText-2", leave=False, disable=len(chunks) < 2):
         if chunk.numel() < 2:
             continue
         input_ids = chunk.unsqueeze(0).to(device)

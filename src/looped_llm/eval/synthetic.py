@@ -11,6 +11,7 @@ from dataclasses import dataclass
 from typing import Any, Sequence
 
 import torch
+from tqdm import tqdm
 from transformers import PreTrainedModel, PreTrainedTokenizerBase
 
 from looped_llm.eval.scoring import score_choices
@@ -126,7 +127,9 @@ def evaluate_synthetic_suite(
         for depth in depths:
             examples = gen_fn(depth=depth, num_samples=samples_per_depth, seed=seed)
             correct = 0
-            for idx, ex in enumerate(examples):
+            for idx, ex in enumerate(
+                tqdm(examples, desc=f"{task_name} d={depth}", leave=False, disable=len(examples) < 2)
+            ):
                 pred_idx, scores = score_choices(
                     model=model,
                     tokenizer=tokenizer,

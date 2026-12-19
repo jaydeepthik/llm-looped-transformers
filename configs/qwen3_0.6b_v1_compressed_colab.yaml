@@ -1,0 +1,42 @@
+# Google Colab (T4 15GB / L4 / A100) - v1 Compressed Upcycling (4 + 4 + 4 = 12 unique layers)
+# Averages middle 20 layers (4..23) into 4 core layers; T=5 matches original 28-layer depth.
+run_name: qwen3_0.6b_v1_compressed_colab
+seed: 42
+results_dir: results
+
+model:
+  name: Qwen/Qwen3-0.6B
+  device: auto
+  dtype: auto
+  attn_implementation: sdpa
+  cache_dir: models
+
+loop:
+  prelude_layers: 4
+  core_layers: 4
+  coda_layers: 4
+  core_init: average_buckets
+  sweep_loops: [1, 2, 3, 4, 5, 6]
+  run_bench: true
+  diagnostic_top_k: 5
+
+eval:
+  dataset_cache_dir: .hf_cache/datasets
+  save_traces: true
+  run_wikitext: true
+  wikitext_max_samples: 128
+  wikitext_seq_len: 512
+  run_synthetic: true
+  synthetic_samples_per_depth: 100
+  synthetic_depths: [1, 2, 4, 6, 8]
+  run_arc: true
+  arc_max_samples: 250
+  run_gsm8k: false     # kept off in v1 until v3 KV caching speeds up multi-loop decode
+  gsm8k_max_samples: 100
+  gsm8k_max_new_tokens: 256
+
+bench:
+  prompt_len: 256
+  gen_len: 128
+  warmup_runs: 2
+  timed_runs: 5

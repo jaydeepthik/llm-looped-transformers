@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -60,7 +61,18 @@ def apply_overrides(cfg: RunConfig, args: argparse.Namespace) -> RunConfig:
     return cfg
 
 
+def _fmt_duration(seconds: float) -> str:
+    if seconds < 60:
+        return f"{seconds:.1f}s"
+    mins, secs = divmod(int(round(seconds)), 60)
+    hours, mins = divmod(mins, 60)
+    if hours > 0:
+        return f"{hours}h {mins}m {secs}s"
+    return f"{mins}m {secs}s"
+
+
 def main() -> None:
+    run_start = time.perf_counter()
     args = parse_args()
     cfg = apply_overrides(load_config(args.config), args)
 
@@ -102,7 +114,11 @@ def main() -> None:
 
     with TraceLogger(trace_path, enabled=cfg.eval.save_traces) as tracer:
         if cfg.eval.run_synthetic:
-            print("[v0] Running synthetic depth-sensitivity suite...")
+            t0 = time.perf_counter()
+            print(
+                f"[v0] Synthetic suite ({len(cfg.eval.synthetic_depths)} depths x "
+                f"{cfg.eval.synthetic_samples_per_depth} samples)..."
+            )
             results["eval"]["synthetic"] = evaluate_synthetic_suite(
                 model=model,
                 tokenizer=tokenizer,
@@ -112,9 +128,16 @@ def main() -> None:
                 seed=cfg.seed,
                 tracer=tracer,
             )
+            vt = results["eval"]["synthetic"]["variable_tracking"]["overall_accuracy"]
+            ma = results["eval"]["synthetic"]["modular_addition"]["overall_accuracy"]
+            print(f"[v0]   done in {_fmt_duration(time.perf_counter() - t0)} -> var_track={vt:.3f}, mod_add={ma:.3f}")
 
         if cfg.eval.run_wikitext:
-            print("[v0] Evaluating WikiText-2 perplexity...")
+            t0 = time.perf_counter()
+            print(
+                f"[v0] WikiText-2 perplexity (max_samples={cfg.eval.wikitext_max_samples}, "
+                f"seq_len={cfg.eval.wikitext_seq_len})..."
+            )
             results["eval"]["wikitext2"] = evaluate_wikitext2(
                 model=model,
                 tokenizer=tokenizer,
@@ -123,9 +146,15 @@ def main() -> None:
                 seq_len=cfg.eval.wikitext_seq_len,
                 cache_dir=cfg.eval.dataset_cache_dir,
             )
+            wt = results["eval"]["wikitext2"]
+            print(
+                f"[v0]   done in {_fmt_duration(time.perf_counter() - t0)} -> "
+                f"ppl={wt['perplexity']} (nll={wt['nll']}, chunks={wt['num_chunks']})"
+            )
 
         if cfg.eval.run_arc:
-            print("[v0] Evaluating ARC-Challenge...")
+            t0 = time.perf_counter()
+            print(f"[v0] ARC-Challenge ({cfg.eval.arc_max_samples} samples)...")
             results["eval"]["arc_challenge"] = evaluate_arc_challenge(
                 model=model,
                 tokenizer=tokenizer,
@@ -134,9 +163,18 @@ def main() -> None:
                 cache_dir=cfg.eval.dataset_cache_dir,
                 tracer=tracer,
             )
+            arc = results["eval"]["arc_challenge"]
+            print(
+                f"[v0]   done in {_fmt_duration(time.perf_counter() - t0)} -> "
+                f"acc={arc['accuracy']:.3f} ({arc['correct']}/{arc['total']})"
+            )
 
         if cfg.eval.run_gsm8k:
-            print("[v0] Evaluating GSM8K...")
+            t0 = time.perf_counter()
+            print(
+                f"[v0] GSM8K ({cfg.eval.gsm8k_max_samples} samples, "
+                f"max_new_tokens={cfg.eval.gsm8k_max_new_tokens})..."
+            )
             results["eval"]["gsm8k"] = evaluate_gsm8k(
                 model=model,
                 tokenizer=tokenizer,
@@ -146,10 +184,19 @@ def main() -> None:
                 cache_dir=cfg.eval.dataset_cache_dir,
                 tracer=tracer,
             )
+            gsm = results["eval"]["gsm8k"]
+            print(
+                f"[v0]   done in {_fmt_duration(time.perf_counter() - t0)} -> "
+                f"acc={gsm['accuracy']:.3f} ({gsm['correct']}/{gsm['total']})"
+            )
 
         results["trace_count"] = tracer.count
 
-    print("[v0] Running prefill/decode throughput & memory benchmark...")
+    t0 = time.perf_counter()
+    print(
+        f"[v0] Benchmark (prompt={cfg.bench.prompt_len}, gen={cfg.bench.gen_len}, "
+        f"runs={cfg.bench.timed_runs}, use_cache=True)..."
+    )
     results["bench"]["generation_cached"] = benchmark_generation(
         model=model,
         device=device,
@@ -159,14 +206,19 @@ def main() -> None:
         timed_runs=cfg.bench.timed_runs,
         use_cache=True,
     )
+    b = results["bench"]["generation_cached"]
+    print(
+        f"[v0]   done in {_fmt_duration(time.perf_counter() - t0)} -> "
+        f"prefill={b['prefill_tok_per_sec']} tok/s | decode={b['decode_tok_per_sec']} tok/s | mem={b['memory']}"
+    )
 
     out_path.parent.mkdir(parents=True, exist_ok=True)
     out_path.write_text(json.dumps(results, indent=2), encoding="utf-8")
 
-    print(f"\n[v0] Saved results -> {out_path}")
+    total_elapsed = time.perf_counter() - run_start
+    print(f"\n[v0] Finished in {_fmt_duration(total_elapsed)} | Saved results -> {out_path}")
     if trace_path is not None:
         print(f"[v0] Saved traces ({results['trace_count']} rows) -> {trace_path}")
-    print(json.dumps({"eval": results["eval"], "bench": results["bench"]}, indent=2))
 
 
 if __name__ == "__main__":

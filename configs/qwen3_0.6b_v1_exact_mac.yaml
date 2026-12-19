@@ -1,0 +1,42 @@
+# Mac M3 (16 GB) - v1 Exact Partition (12 + 4 + 12 = 28 layers)
+# At T=1, this reproduces Qwen3-0.6B v0 identically; T=2,3,4 repeat middle layers 12..15.
+run_name: qwen3_0.6b_v1_exact_mac
+seed: 42
+results_dir: results
+
+model:
+  name: Qwen/Qwen3-0.6B
+  device: auto
+  dtype: auto
+  attn_implementation: sdpa
+  cache_dir: models
+
+loop:
+  prelude_layers: 12
+  core_layers: 4
+  coda_layers: 12
+  core_init: middle_slice
+  sweep_loops: [1, 2, 3, 4]
+  run_bench: true
+  diagnostic_top_k: 5
+
+eval:
+  dataset_cache_dir: .hf_cache/datasets
+  save_traces: true
+  run_wikitext: true
+  wikitext_max_samples: 64
+  wikitext_seq_len: 512
+  run_synthetic: true
+  synthetic_samples_per_depth: 50
+  synthetic_depths: [1, 2, 4, 6]
+  run_arc: true
+  arc_max_samples: 100
+  run_gsm8k: false     # kept off in v1 until v3 KV caching speeds up multi-loop decode
+  gsm8k_max_samples: 50
+  gsm8k_max_new_tokens: 256
+
+bench:
+  prompt_len: 128
+  gen_len: 64
+  warmup_runs: 1
+  timed_runs: 3

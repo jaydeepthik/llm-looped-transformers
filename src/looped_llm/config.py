@@ -54,6 +54,23 @@ class BenchConfig:
 
 
 @dataclass
+class LoopRunConfig:
+    prelude_layers: int = 12
+    core_layers: int = 4
+    coda_layers: int = 12
+    core_init: str = "middle_slice"
+    sweep_loops: list[int] = field(default_factory=lambda: [1, 2, 3, 4])
+    run_bench: bool = True
+    diagnostic_top_k: int = 5
+    diagnostic_prompts: list[str] = field(
+        default_factory=lambda: [
+            "Track the variable assignments and return only the final single digit.\nv0 = 7; v1 = v0; v2 = v1.\nWhat is v2? Answer: ",
+            "Compute the sum modulo 10 and return only the final single digit (0-9).\nExpression: (4 + 8 + 5) mod 10\nAnswer: ",
+        ]
+    )
+
+
+@dataclass
 class RunConfig:
     run_name: str = "baseline_v0"
     seed: int = 42
@@ -61,6 +78,7 @@ class RunConfig:
     model: ModelConfig = field(default_factory=ModelConfig)
     eval: EvalConfig = field(default_factory=EvalConfig)
     bench: BenchConfig = field(default_factory=BenchConfig)
+    loop: LoopRunConfig | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -69,6 +87,7 @@ class RunConfig:
 def load_config(path: str | Path) -> RunConfig:
     """Load a YAML run config into typed dataclasses."""
     raw = yaml.safe_load(Path(path).read_text(encoding="utf-8")) or {}
+    loop_raw = raw.get("loop")
     return RunConfig(
         run_name=raw.get("run_name", "baseline_v0"),
         seed=int(raw.get("seed", 42)),
@@ -76,4 +95,5 @@ def load_config(path: str | Path) -> RunConfig:
         model=ModelConfig(**(raw.get("model") or {})),
         eval=EvalConfig(**(raw.get("eval") or {})),
         bench=BenchConfig(**(raw.get("bench") or {})),
+        loop=LoopRunConfig(**loop_raw) if loop_raw is not None else None,
     )
