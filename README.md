@@ -78,3 +78,35 @@ Unique params drop **`596.05M → 344.35M`** (**-42.2%**, `1,136.9 MB → 656.8 
 | `6` | 32 | 7,262,484 (`nll=15.80`) | 17.0% | 11.5% | 8.0% | 5.02 | 5m 41s |
 
 - **Takeaway for `v2`:** Naive cross-layer weight averaging (`average_buckets`) collapses to random guessing zero-shot (`~10%` synthetic, `PPL > 155K`, `NaN` at `T=4` in `fp16`). Starting `v2` uptraining from **`middle_slice`** preserves coherent pretrained circuits and avoids starting from `NLL ≈ 12`.
+
+### `v1` Loop Diagnostics & Logit Lens (`exact` vs. `compressed`)
+Computed via `src/looped_llm/bench/diagnostics.py` (skipping `coda` when decoding `lm_head(norm(h_t))` at the last token).
+
+**Prompt 1 — Variable Tracking** (`v0 = 7; v1 = v0; v2 = v1. What is v2? Answer: `, gold = `"7"`)
+
+| Step | `exact` Norm | `exact` Cos | `exact` RelΔ | `exact` Ent | `exact` Top-1 | `comp` Norm | `comp` Cos | `comp` RelΔ | `comp` Ent | `comp` Top-1 |
+| :--- | :-: | :-: | :-: | :-: | :--- | :-: | :-: | :-: | :-: | :--- |
+| `prelude` | 222.2 | — | — | 6.80 | `"imate"` (0.04) | 194.2 | — | — | 6.88 | `"exion"` (0.09) |
+| `loop_1` | 236.0 | **0.844** | **0.714** | 4.84 | `"ship"` (0.37) | 203.8 | **0.642** | **1.309** | 6.61 | `"ives"` (0.08) |
+| `loop_2` | 251.7 | 0.958 | 0.428 | 6.20 | `"0"` (0.08) | 215.3 | 0.888 | 0.748 | 6.29 | `" Sob"` (0.14) |
+| `loop_3` | 268.4 | 0.976 | 0.331 | 4.63 | `"0"` (0.25) | 228.8 | 0.951 | 0.527 | 5.65 | `" Sob"` (0.28) |
+| `loop_4` | 286.6 | 0.982 | 0.289 | 4.61 | `"0"` (0.20) | 244.3 | 0.972 | 0.412 | 6.51 | `" Sob"` (0.11) |
+| `loop_5` | — | — | — | — | — | 261.4 | 0.983 | 0.336 | 6.70 | `" implementation"` (0.05) |
+| `loop_6` | — | — | — | — | — | 280.0 | 0.988 | 0.281 | 6.64 | `"습"` (0.06) |
+
+**Prompt 2 — Modular Addition** (`(4 + 8 + 5) mod 10 Answer: `, gold = `"7"`)
+
+| Step | `exact` Norm | `exact` Cos | `exact` RelΔ | `exact` Ent | `exact` Top-1 | `comp` Norm | `comp` Cos | `comp` RelΔ | `comp` Ent | `comp` Top-1 |
+| :--- | :-: | :-: | :-: | :-: | :--- | :-: | :-: | :-: | :-: | :--- |
+| `prelude` | 218.9 | — | — | 7.72 | `"able"` (0.10) | 191.4 | — | — | 7.61 | `"exion"` (0.03) |
+| `loop_1` | 233.0 | **0.831** | **0.737** | 7.24 | `<\|endoftext\|>` (0.05) | 200.4 | **0.680** | **1.188** | 6.69 | `"termination"` (0.12) |
+| `loop_2` | 249.5 | 0.958 | 0.435 | 6.52 | `"ones"` (0.15) | 210.8 | 0.888 | 0.715 | 6.26 | `"termination"` (0.12) |
+| `loop_3` | 268.3 | 0.976 | 0.351 | 6.33 | `"3"` (0.11) | 223.9 | 0.950 | 0.529 | 6.53 | `"oric"` (0.11) |
+| `loop_4` | 289.9 | 0.981 | 0.312 | 6.31 | `"Tickets"` (0.08) | 239.3 | 0.973 | 0.416 | 6.73 | `" runaway"` (0.07) |
+| `loop_5` | — | — | — | — | — | 256.6 | 0.982 | 0.343 | 6.28 | `" runaway"` (0.15) |
+| `loop_6` | — | — | — | — | — | 275.9 | 0.988 | 0.294 | 5.88 | `" runaway"` (0.20) |
+
+- **`loop_1` shock:** `exact` transitions smoothly (`cos = 0.844 / 0.831`, `rel_delta = 0.71 / 0.74`), while `compressed` moves >100% of the state norm in one step (`cos = 0.642 / 0.680`, `rel_delta = 1.31 / 1.19`).
+- **Directional plateau, magnitude drift:** Both reach `cos ≈ 0.98–0.988`, yet `rel_delta` stays `~0.28–0.31` and `mean_hidden_norm` grows `+6–8%` per loop—directly motivating Loop Gates and norm stabilization in `v2`.
+- **Logit Lens signal:** `exact` enters digit-prediction mode on Prompt 1 (`"0"`, `"6"`, `"3"`, entropy `6.80 → 4.61`), whereas `compressed` never surfaces any digit in top-5 across all 6 loops on either prompt.
+- **Caveat:** Because Logit Lens skips `coda`, intermediate top-1 tokens are noisy even when the full model is accurate (e.g. `exact` `T=1` gets `84%` on `depth_1` variable tracking). The trend across `t` is the diagnostic signal.
