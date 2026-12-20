@@ -110,3 +110,58 @@ Computed via `src/looped_llm/bench/diagnostics.py` (skipping `coda` when decodin
 - **Directional plateau, magnitude drift:** Both reach `cos ≈ 0.98–0.988`, yet `rel_delta` stays `~0.28–0.31` and `mean_hidden_norm` grows `+6–8%` per loop—directly motivating Loop Gates and norm stabilization in `v2`.
 - **Logit Lens signal:** `exact` enters digit-prediction mode on Prompt 1 (`"0"`, `"6"`, `"3"`, entropy `6.80 → 4.61`), whereas `compressed` never surfaces any digit in top-5 across all 6 loops on either prompt.
 - **Caveat:** Because Logit Lens skips `coda`, intermediate top-1 tokens are noisy even when the full model is accurate (e.g. `exact` `T=1` gets `84%` on `depth_1` variable tracking). The trend across `t` is the diagnostic signal.
+
+## `v2` Architecture — Loop Stabilizers & Shared-Core LoRA
+
+Inside each recurrent loop iteration $t \in \{1, \dots, T\}$, three lightweight stabilizers (`src/looped_llm/modeling/stabilizers.py`) wrap the shared core while LoRA adapters (`src/looped_llm/training/lora.py`) adapt only `shared_core`:
+
+```mermaid
+flowchart TD
+    X["Input IDs"] --> E["embed_tokens (frozen)"]
+    E --> P["Prelude layers 0..11 (frozen)"]
+    P --> H0["h_0 (saved read-only anchor)"]
+
+    subgraph LOOP["Repeated T times (step t = 1..T)"]
+        H0 -. "init (t = 1 only)" .-> PREV["h_{t-1} (current loop state)"]
+        PREV --> ADD["Add stabilizers (prepare_input): h_in = h_{t-1} + e_t + beta_t * h_0"]
+        SE["Step Embedding e_t (init 0)"] --> ADD
+        H0 -. "Anchor residual (beta_t, init 0)" .-> ADD
+        ADD --> CORE["Shared Core layers 12..15 (frozen base + LoRA A, B)"]
+        CORE --> HC["h_core"]
+        HC --> GATE["Loop Gate (apply_gate): h_t = alpha_t * h_core + (1 - alpha_t) * h_{t-1}"]
+        PREV -. "Residual skip (1 - alpha_t)" .-> GATE
+        G["alpha_t = sigmoid(g_t) (g_1=+4.0, g_{t>1}=-2.0)"] --> GATE
+        GATE --> HT["h_t (updated loop state)"]
+        HT -. "loop back (if t < T)" .-> PREV
+    end
+
+    HT -. "exit (when t = T)" .-> C["Coda layers 16..27 (frozen)"]
+    C --> N["RMSNorm + lm_head (frozen)"]
+    N --> O["Logits"]
+
+    classDef stepStyle fill:#dbeafe,stroke:#2563eb,stroke-width:2px,color:#1e3a8a
+    classDef anchorStyle fill:#fef3c7,stroke:#d97706,stroke-width:2px,color:#78350f
+    classDef gateStyle fill:#dcfce7,stroke:#16a34a,stroke-width:2px,color:#14532d
+    classDef coreStyle fill:#f3e8ff,stroke:#7c3aed,stroke-width:2px,color:#4c1d95
+
+    class SE stepStyle
+    class H0 anchorStyle
+    class G,GATE gateStyle
+    class CORE coreStyle
+
+    linkStyle 5 stroke:#2563eb,stroke-width:3px
+    linkStyle 6 stroke:#d97706,stroke-width:3px
+    linkStyle 10 stroke:#16a34a,stroke-width:3px
+    linkStyle 11 stroke:#16a34a,stroke-width:3px
+```
+
+Color key: **Blue** = Step Embedding (`e_t`), **Amber** = Input Injection / anchor (`beta_t * h_0`), **Green** = Loop Gate (`g_t` / `alpha_t` and residual skip `h_{t-1}`), **Purple** = Shared Core + LoRA.
+
+| Component | Where It Runs | Trainable Params (`Qwen3-0.6B`, `T_max=4`) | Init | Role |
+| :--- | :--- | :---: | :--- | :--- |
+| **Step Embedding (`e_t`)** | Before `shared_core` | `4 × 1024 = 4,096` | `0` | Tells weight-tied core which iteration `t` it is on |
+| **Input Injection (`beta_t`)** | Before `shared_core` | `4` *(or `4,096` per-channel)* | `0` | Anchors back to Prelude output `h_0` so prompt info isn't lost |
+| **Loop Gate (`g_t`)** | After `shared_core` | `4` *(or `4,096` per-channel)* | `g_1=+4`, `g_{t>1}=-2` | Controls norm drift by blending `h_core` with `h_{t-1}` |
+| **LoRA (`lora_a`, `lora_b`)** | Inside `shared_core` only | `q/k/v/o/gate/up/down_proj` (rank `8`) | `B = 0`, `A = Kaiming` | Adapts recurrent core computation while keeping base weights frozen |
+
+Notice `apply_gate` blends `h_core` back with **`h_{t-1}`** (before `e_t` and `beta_t * h_0` were added), not with `h_in`, so the step embedding and anchor don't stack onto the residual stream across iterations.

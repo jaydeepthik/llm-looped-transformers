@@ -15,6 +15,8 @@ import torch
 import torch.nn as nn
 from transformers import PreTrainedModel
 
+from looped_llm.modeling.stabilizers import LoopStabilizers, StabilizerConfig
+
 CoreInitStrategy = Literal["middle_slice", "average_buckets"]
 
 
@@ -122,6 +124,7 @@ class LoopedCausalLM(nn.Module):
         norm: nn.Module,
         lm_head: nn.Module,
         loop_config: LoopedConfig,
+        stabilizers: LoopStabilizers | None = None,
     ) -> None:
         super().__init__()
         self.config = config
@@ -133,6 +136,7 @@ class LoopedCausalLM(nn.Module):
         self.norm = norm
         self.lm_head = lm_head
         self.loop_config = loop_config
+        self.stabilizers = stabilizers
 
     @classmethod
     def from_pretrained_model(
@@ -140,6 +144,7 @@ class LoopedCausalLM(nn.Module):
         base_model: PreTrainedModel,
         loop_config: LoopedConfig,
         copy_weights: bool = True,
+        stabilizer_config: StabilizerConfig | None = None,
     ) -> LoopedCausalLM:
         """Convert a loaded HF model (`Qwen3ForCausalLM`, `LlamaForCausalLM`, etc.) into a looped model."""
         backbone = getattr(base_model, "model", None)
@@ -187,6 +192,16 @@ class LoopedCausalLM(nn.Module):
         else:
             raise ValueError(f"Unknown core_init strategy: {loop_config.core_init!r}")
 
+        stabilizers: LoopStabilizers | None = None
+        if stabilizer_config is not None:
+            hidden_size = int(getattr(base_model.config, "hidden_size"))
+            target_device = next(backbone.embed_tokens.parameters()).device
+            # Keep tiny stabilizer weights in fp32 for stable optimizer updates;
+            # forward casts them to activation dtype automatically.
+            stabilizers = LoopStabilizers(hidden_size=hidden_size, config=stabilizer_config).to(
+                device=target_device, dtype=torch.float32
+            )
+
         return cls(
             config=base_model.config,
             embed_tokens=maybe_copy(backbone.embed_tokens),
@@ -197,6 +212,7 @@ class LoopedCausalLM(nn.Module):
             norm=maybe_copy(backbone.norm),
             lm_head=maybe_copy(base_model.lm_head),
             loop_config=loop_config,
+            stabilizers=stabilizers,
         )
 
     def _run_layers(
@@ -254,18 +270,30 @@ class LoopedCausalLM(nn.Module):
         hidden_states = self._run_layers(
             self.prelude, hidden_states, causal_mask, position_ids, position_embeddings, cache_position
         )
+        h_prelude = hidden_states
 
         loop_states: list[torch.Tensor] | None = [hidden_states] if return_loop_states else None
 
-        # 2. Shared Core executed T times
-        for _ in range(loops):
-            hidden_states = self._run_layers(
+        # 2. Shared Core executed T times (with optional v2 stabilizers)
+        for step_idx in range(loops):
+            h_prev = hidden_states
+            h_in = (
+                self.stabilizers.prepare_input(h_prev, h_prelude, step_idx)
+                if self.stabilizers is not None
+                else h_prev
+            )
+            h_core = self._run_layers(
                 self.shared_core,
-                hidden_states,
+                h_in,
                 causal_mask,
                 position_ids,
                 position_embeddings,
                 cache_position,
+            )
+            hidden_states = (
+                self.stabilizers.apply_gate(h_prev, h_core, step_idx)
+                if self.stabilizers is not None
+                else h_core
             )
             if loop_states is not None:
                 loop_states.append(hidden_states)
