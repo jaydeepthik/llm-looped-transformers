@@ -6,8 +6,11 @@ a `12 + 4 + 12` `middle_slice` model stays close to the unmodified `v0` baseline
   Initialized near 1.0 for loop 1 (`+4.0`) and gently closed for loops >= 2 (`-2.0`).
 - Step Embedding (`e_t`): zero-initialized per-iteration vector added before the core
   so the weight-tied layers know which loop step `t` they are executing.
-- Input Injection / Anchor (`beta_t`): zero-initialized scaling factor that mixes the
-  original *prelude* output `h_0` back into each loop step so input info isn't lost.
+- Input Injection / Anchor (`beta_t`): zero-initialized additive term (`h_{t-1} + beta_t * h_0`)
+  that pulls the loop state's **direction** back toward the original prelude output `h_0`
+  (under `RMSNorm`). Note: without `loop_gate`, additive injection increases raw L2 norm
+  across loops even while reducing angular/perplexity drift; use a convex blend if you
+  want norm-preserving anchoring.
 """
 
 from __future__ import annotations
