@@ -75,6 +75,7 @@ def _fmt_duration(seconds: float) -> str:
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Run v3 loop KV-cache speed, memory & accuracy benchmarks.")
     parser.add_argument("--config", type=str, default="configs/qwen3_0.6b_v3_mac.yaml")
+    parser.add_argument("--run-name", type=str, default=None, help="Override run_name (avoids overwriting previous results).")
     parser.add_argument("--checkpoint", type=str, default=None, help="Override v2 .pt checkpoint path.")
     parser.add_argument("--modes", type=str, nargs="+", default=None, choices=["uncached", "exact", "share_first"])
     parser.add_argument("--loops", type=int, nargs="+", default=None, help="Override sweep_loops.")
@@ -87,7 +88,7 @@ def main() -> None:
     args = parse_args()
     raw = yaml.safe_load(Path(args.config).read_text(encoding="utf-8")) or {}
 
-    run_name = raw.get("run_name", "qwen3_0.6b_v3")
+    run_name = args.run_name or raw.get("run_name", "qwen3_0.6b_v3")
     seed = int(raw.get("seed", 42))
     results_dir = raw.get("results_dir", "results")
     model_cfg = ModelConfig(**(raw.get("model") or {}))

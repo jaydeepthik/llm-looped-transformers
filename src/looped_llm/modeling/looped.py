@@ -15,6 +15,12 @@ import torch
 import torch.nn as nn
 from transformers import PreTrainedModel
 
+from looped_llm.modeling.early_exit import (
+    EarlyExitConfig,
+    ExitStats,
+    compute_halt_metric,
+    should_halt,
+)
 from looped_llm.modeling.kv_cache import CacheMode, LoopKVCache
 from looped_llm.modeling.stabilizers import LoopStabilizers, StabilizerConfig
 
@@ -261,9 +267,18 @@ class LoopedCausalLM(nn.Module):
         use_cache: bool = False,
         past_key_values: LoopKVCache | None = None,
         cache_mode: CacheMode = "exact",
+        early_exit: EarlyExitConfig | None = None,
+        exit_stats: ExitStats | None = None,
     ) -> LoopedOutput:
-        """Run Prelude -> Shared Core x T -> Coda with optional loop-indexed KV caching."""
-        loops = self.loop_config.num_loops if num_loops is None else num_loops
+        """Run Prelude -> Shared Core x T -> Coda with optional KV cache and early exit."""
+        if early_exit is not None:
+            if num_loops is not None and num_loops != early_exit.max_loops:
+                raise ValueError(
+                    f"num_loops ({num_loops}) conflicts with early_exit.max_loops ({early_exit.max_loops})."
+                )
+            loops = early_exit.max_loops
+        else:
+            loops = self.loop_config.num_loops if num_loops is None else num_loops
         if loops < 1:
             raise ValueError(f"num_loops must be >= 1, got {loops}.")
 
@@ -275,6 +290,12 @@ class LoopedCausalLM(nn.Module):
         batch_size, query_len = input_ids.shape
         total_len = past_len + query_len
         device = input_ids.device
+
+        if early_exit is not None and batch_size != 1:
+            raise ValueError(
+                f"early_exit currently requires batch_size=1, got batch_size={batch_size}."
+            )
+        can_halt = early_exit is not None and (query_len == 1 or early_exit.halt_during_prefill)
 
         hidden_states = self.embed_tokens(input_ids)
         cache_position = torch.arange(past_len, total_len, dtype=torch.long, device=device)
@@ -310,7 +331,9 @@ class LoopedCausalLM(nn.Module):
 
         loop_states: list[torch.Tensor] | None = [hidden_states] if return_loop_states else None
 
-        # 2. Shared Core executed T times (with optional v2 stabilizers + loop KV cache)
+        # 2. Shared Core executed up to T times (with optional v2 stabilizers, KV cache, v4 early exit)
+        actual_loops = 0
+        halt_metric: float | None = None
         for step_idx in range(loops):
             h_prev = hidden_states
             h_in = (
@@ -337,6 +360,31 @@ class LoopedCausalLM(nn.Module):
             if loop_states is not None:
                 loop_states.append(hidden_states)
 
+            actual_loops = step_idx + 1
+            if can_halt and early_exit is not None and actual_loops >= early_exit.min_loops:
+                if actual_loops < loops:
+                    halt_metric = compute_halt_metric(
+                        early_exit.rule,
+                        h_prev,
+                        hidden_states,
+                        norm=self.norm,
+                        lm_head=self.lm_head,
+                    )
+                    if should_halt(early_exit.rule, halt_metric, early_exit.threshold):
+                        if kv_cache is not None:
+                            kv_cache.carry_over_core(
+                                from_step=step_idx,
+                                to_steps=range(step_idx + 1, loops),
+                                num_tokens=query_len,
+                            )
+                        break
+                elif early_exit.rule == "rel_delta" and exit_stats is not None:
+                    # Cheap diagnostic metric on final loop (skip expensive lm_head for entropy/max_prob).
+                    halt_metric = compute_halt_metric(early_exit.rule, h_prev, hidden_states)
+
+        if can_halt and exit_stats is not None:
+            exit_stats.record(actual_loops, halt_metric)
+
         # 3. Coda (exit layers) + head
         hidden_states = self._run_layers(
             self.coda,
@@ -355,7 +403,7 @@ class LoopedCausalLM(nn.Module):
         return LoopedOutput(
             logits=logits,
             loop_states=loop_states,
-            num_loops=loops,
+            num_loops=actual_loops,
             past_key_values=kv_cache,
         )
 
@@ -372,8 +420,10 @@ class LoopedCausalLM(nn.Module):
         eos_token_id: int | list[int] | None = None,
         use_cache: bool = True,
         cache_mode: CacheMode = "exact",
+        early_exit: EarlyExitConfig | None = None,
+        exit_stats: ExitStats | None = None,
     ) -> torch.Tensor:
-        """Autoregressive decoding with optional loop-indexed KV caching (`v3`)."""
+        """Autoregressive decoding with optional loop-indexed KV cache (`v3`) and early exit (`v4`)."""
         generated = input_ids.clone()
         cur_mask = attention_mask.clone() if attention_mask is not None else None
 
@@ -403,10 +453,19 @@ class LoopedCausalLM(nn.Module):
                     use_cache=True,
                     past_key_values=past,
                     cache_mode=cache_mode,
+                    early_exit=early_exit,
+                    exit_stats=exit_stats,
                 )
                 past = out.past_key_values
             else:
-                out = self.forward(generated, attention_mask=cur_mask, num_loops=num_loops, use_cache=False)
+                out = self.forward(
+                    generated,
+                    attention_mask=cur_mask,
+                    num_loops=num_loops,
+                    use_cache=False,
+                    early_exit=early_exit,
+                    exit_stats=exit_stats,
+                )
 
             next_logits = out.logits[:, -1, :].float()
 

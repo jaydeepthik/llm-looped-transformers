@@ -135,3 +135,49 @@ class LoopKVCache:
 
     def clear(self) -> None:
         self._slots.clear()
+
+    def carry_over_core(
+        self,
+        from_step: int,
+        to_steps: range | list[int],
+        num_tokens: int = 1,
+    ) -> None:
+        """Copy trailing `num_tokens` core `(K, V)` from `from_step` into skipped `to_steps`.
+
+        Used by `v4` test-time Adaptive Early Exit when halting at `t* = from_step + 1 < T_max`:
+        - In `"share_first"` mode, loops `t >= 2` already reuse a read-only view over
+          `loop_step=0`, so no carry-over copy is needed (no-op).
+        - In `"exact"` mode, skipped `shared_core` slots `t*+1..T_max` were never executed;
+          copying `(K_{t*}, V_{t*})` (projected from `h_{t*-1}`) is an **approximation** of
+          what those later loops would have projected from `h_{t*}`. With `rel_delta < tau`,
+          `h_{t*} ~= h_{t*-1}`, keeping the drift bounded while keeping every cache slot
+          at identical `seq_len`.
+        """
+        if self.mode == "share_first" or num_tokens <= 0:
+            return
+        targets = list(to_steps)
+        if not targets:
+            return
+
+        # Collect source layer indices first so creating new slots never mutates while iterating.
+        core_layer_idxs = sorted(
+            layer_idx
+            for (section, layer_idx, step) in self._slots
+            if section == "core" and step == from_step
+        )
+        if not core_layer_idxs:
+            raise RuntimeError(
+                f"Cannot carry over core KV from loop_step={from_step}: no core slots populated."
+            )
+
+        for layer_idx in core_layer_idxs:
+            src_slot = self._slots[("core", layer_idx, from_step)]
+            if src_slot.key_cache is None or src_slot.value_cache is None:
+                raise RuntimeError(
+                    f"Source core KV slot ('core', {layer_idx}, {from_step}) is empty."
+                )
+            k_slice = src_slot.key_cache[:, :, -num_tokens:, :]
+            v_slice = src_slot.value_cache[:, :, -num_tokens:, :]
+            for dst_step in targets:
+                dst_slot = self.get_slot("core", layer_idx, dst_step)
+                dst_slot.update(k_slice, v_slice, layer_idx)

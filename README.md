@@ -258,3 +258,72 @@ Aligned with Mac `v0`–`v2`: WikiText-2 (`63` chunks × `512`), Synthetic (`50`
 - **Speed recovery:** `exact` hits `46.08 tok/s` at `T=1` (**5.65×** vs. uncached, ~95% of native HF `v0`'s `48.65 tok/s`) and `32.14 tok/s` at `T=4` (40 effective layers), matching `v2` PPL/synthetic scores to 4 decimal places.
 - **`share_first` compression:** On gated `v2` (`cos = 0.9994`, `rel_delta = 0.047`), `share_first` holds KV cache flat at `21.0 MB` (`28` slots, **`-30%` total / `4×` core KV savings**, `-496 MB` MPS driver memory at `T=4`) and runs slightly faster (`+0.5 tok/s`) with minimal quality delta (`+0.08` PPL, `-0.5%` VarTrk, `-1.0%` ModAdd at `T=4`).
 - **`GSM8K` observation:** `v2` (`WikiText-2` + synthetic only, no math CoT data) starts below unmodified `v0` (`52.0% → 36.0%` at `T=1`), and extra loops recover part of the gap (`42.0%` `exact` at `T=2`, `44.0%` `share_first` at `T=4`).
+
+### Mac M3 Results — No-LoRA Control (`v2_ablation_gate_step_anchor.pt`, `4,104` params)
+Tests the hypothesis that LoRA (`725K` params) overfits the `v2` WikiText + synthetic mix and forgets math CoT on `GSM8K`. Same aligned eval settings as above (`max_steps=120` vs. LoRA's `max_steps=60`, `has_lora=false`, output: `qwen3_0.6b_v3_nolora_mac.json`).
+
+| `T` | Mode | Decode `tok/s` ↑ | Slots | KV MB | Driver MB | PPL ↓ | VarTrk (`d6`) ↑ | ModAdd ↑ | GSM8K (50) ↑ |
+| :-: | :--- | :---: | :-: | :-: | :-: | :-: | :-: | :-: | :-: |
+| `1` | `exact` | `48.53` | `28` | `21.0` | `3,365` | `26.86` | `77.0%` (`46%`) | **`65.5%`** | `42.0%` (21/50) |
+| `1` | `share_first` | `47.66` | `28` | `21.0` | `3,365` | `26.86` | `77.0%` (`46%`) | **`65.5%`** | `42.0%` (21/50) |
+| `2` | `exact` | `29.40`* | `32` | `24.0` | `3,531` | **`26.81`** | `82.0%` (`60%`) | `64.5%` | `42.0%` (21/50) |
+| `2` | `share_first` | `30.08`* | **`28`** | **`21.0`** | **`3,363`** | `26.86` | `81.5%` (`58%`) | `64.5%` | `44.0%` (22/50) |
+| `3` | `exact` | `29.47`* | `36` | `27.0` | `3,701` | `26.88` | `84.5%` (`66%`) | `64.5%` | `46.0%` (23/50) |
+| `3` | `share_first` | `30.74`* | **`28`** | **`21.0`** | **`3,365`** | `26.96` | `83.5%` (`64%`) | `64.5%` | `42.0%` (21/50) |
+| `4` | `exact` | `31.60`* | `40` | `30.0` | `3,867` | `27.10` | **`85.0%`** (`68%`) | `62.5%` | **`48.0%`** (24/50) |
+| `4` | `share_first` | `28.09`* | **`28`** | **`21.0`** | **`3,363`** | `27.20` | **`85.0%`** (`68%`) | `63.5%` | `46.0%` (23/50) |
+
+*\*Noisy prefill/decode timings (`prefill_ms: 483 / 770 / 221 ms` at `T=2/3/4`) reflect macOS MPS/thermal jitter over a ~64-min run; KV and driver memory match the LoRA run identically.*
+
+- **LoRA overfitting confirmed:** At `T=4 exact` vs. `v0` (`26/50`), **No-LoRA** lost `9` and gained `7` (net **`-2`**, `24/50`), whereas **LoRA** lost `13` and gained `6` (net **`-7`**, `19/50`). Head-to-head at `T=4 exact`: No-LoRA solved `7` problems LoRA missed vs. `2` LoRA-only wins. LoRA strongly wins **in-distribution** (`PPL 23.8 vs. 26.9`, `VarTrk 98% vs. 85%`), while frozen base weights preserve `GSM8K`.
+- **Monotonic loop scaling:** Without LoRA, extra loops cleanly improve both **`VarTrack` (`77.0% → 85.0%`, `d6: 46% → 68%`)** and **`GSM8K` (`42.0% → 48.0%`, `T1→T4: +6/-3`, `10/50` flips vs. `22/50` with LoRA)**, with `null_pred = 0` across all runs (`hit_max_tokens = 4–8/50`). *(Caveat: `n = 50`, so 1 question = `2%`.)*
+- **`share_first` without LoRA:** Drops `T=4` KV from `30 → 21 MB` (driver **`-504 MB`**) with only **`+0.10` PPL**, identical `VarTrack` (`85.0%`), **`+1.0%` `ModAdd`**, and `-1` on `GSM8K` (`23/50` vs. `24/50`).
+- **Implication for `v4` (Adaptive Early Exit):** `v2_ablation_gate_step_anchor.pt` is a strong companion checkpoint to LoRA for `v4`, since it exhibits a real `T=1 → 4` accuracy gradient on both `VarTrack` and `GSM8K`.
+
+## `v4` — Test-Time Adaptive Early Exit
+
+Purely inference-time (no retraining): halts each single-token decode step (`query_len = 1`, `batch_size = 1`) once a stopping rule triggers (`src/looped_llm/modeling/early_exit.py`), defaulting to **`rel_delta = ||h_t - h_{t-1}|| / (||h_{t-1}|| + eps) < threshold`**. Also supports `entropy` and `max_prob` (note: `Qwen3-0.6B`'s `lm_head` is ~`155M` params, so output-confidence checks add substantial overhead vs. nearly free `rel_delta`).
+
+- **Exact vs. approximate KV carry-over:** With `halt_during_prefill=false`, `Prelude` KV, `core` KV for `1..t*`, and `Coda` KV (computed from `h_{T_max}` on prefill and `h_{t*}` on decode) are **exact**. In `exact` mode, skipped `core` slots `t*+1..T_max` carry over trailing `(K_{t*}, V_{t*})` (projected from `h_{t*-1}`) via `LoopKVCache.carry_over_core(...)` as an **approximation** to keep all slots aligned in `seq_len`. In `share_first` mode, carry-over is a **no-op** because `t >= 2` already reads loop `1`'s buffer.
+
+### Run `v4` Sweeps
+```bash
+# Mac M3 default sweep (No-LoRA, rel_delta, exact KV, 50 GSM8K samples)
+uv run python scripts/run_adaptive_v4.py --config configs/qwen3_0.6b_v4_mac.yaml
+
+# Zoomed Pareto knee with share_first (no carry-over copies, 21 MB flat KV)
+uv run python scripts/run_adaptive_v4.py --config configs/qwen3_0.6b_v4_mac.yaml \
+  --modes share_first --thresholds 0.0 0.05 0.055 0.06 0.065 0.075 \
+  --run-name qwen3_0.6b_v4_nolora_sf_zoom_mac
+
+# Google Colab (n=100 GSM8K, exact + share_first; see notebooks/colab_v4_adaptive.ipynb)
+uv run python scripts/run_adaptive_v4.py --config configs/qwen3_0.6b_v4_colab.yaml
+```
+
+### Mac M3 — Coarse `exact` Sweep (`v2_ablation_gate_step_anchor.pt`, `40` slots / `30.0 MB`, `50` GSM8K)
+| `thr` (`rel_delta`) | Bench `avg_loops` | Bench `tok/s` ↑ | GSM8K `avg_loops` | GSM8K `tok/s` ↑ | Speedup | GSM8K (50) ↑ | vs `thr=0.0` | Exit Split (`1/2/3/4`) |
+| :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :--- |
+| `0.0` (`T=4` ref) | `4.00` | `33.79` | `4.00` | `30.90` | `1.00×` | **`48%`** (24/50) | ref | `0 / 0 / 0 / 100%` |
+| `0.03` | `4.00` | `33.11` | `4.00` | `31.20` | `1.01×` | **`48%`** (24/50) | `50/50` same | `0 / 0 / 0 / 100%` |
+| **`0.05`** | `3.47` | `34.94` | `3.79` | `31.90` | `1.03×` | **`48%`** (24/50) | **`50/50` same** | `0 / 7.4 / 6.4 / 86.2%` |
+| **`0.08`** | `2.02` | `40.86` | **`2.01`** | **`37.83`** | **`1.22×`** | `46%` (23/50) | `45/50` (`+2/-3`) | `0 / 99.4 / 0.2 / 0.4%` |
+| `0.15` | `2.00` | `37.27` | `2.00` | `36.76` | `1.19×` | `46%` (23/50) | `45/50` (`+2/-3`) | `0 / 100 / 0 / 0%` |
+| `1.0` (`T=1` ref) | `1.00` | **`44.07`** | `1.00` | **`41.49`** | **`1.34×`** | `42%` (21/50) | `41/50` (`+3/-6`) | `99.6 / 0.4 / 0 / 0%` |
+
+### Mac M3 — Zoomed `share_first` Sweep (`v2_ablation_gate_step_anchor.pt`, `28` slots / `21.0 MB` flat KV, `50` GSM8K)
+| `thr` (`rel_delta`) | Bench `avg_loops` | Bench `tok/s` ↑ | GSM8K `avg_loops` | GSM8K `tok/s` ↑ | Speedup | GSM8K (50) ↑ | vs `thr=0.0` | Exit Split (`2/3/4`) |
+| :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :--- |
+| `0.0` (`T=4` ref) | `4.00` | `34.38` | `4.00` | `31.97` | `1.00×` | **`46%`** (23/50) | ref | `0 / 0 / 100%` |
+| `0.05` | `3.95` | `33.79` | `3.94` | `31.99` | `1.00×` | **`46%`** (23/50) | `50/50` same | `1.8 / 2.2 / 96.0%` |
+| `0.055` | `3.45` | `35.37` | `3.54` | `32.42` | `1.01×` | **`46%`** (23/50) | `46/50` (`+2/-2`) | `16.1 / 14.0 / 69.9%` |
+| **`0.06`** *(sweet spot)* | `2.67` | **`38.60`** | **`2.88`** | **`35.52`** | **`1.11×`** | **`46%`** (23/50) | `44/50` (`+3/-3`) | **`47.6 / 17.3 / 35.2%`** |
+| `0.065` | `2.22` | `40.62` | `2.44` | `36.74` | `1.15×` | `38%` (19/50)* | `40/50` (`+3/-7`) | `71.8 / 12.4 / 15.8%` |
+| `0.075` | `2.13` | **`41.18`** | `2.08` | **`38.31`** | **`1.20×`** | `44%` (22/50) | `41/50` (`+4/-5`) | `94.7 / 2.6 / 2.7%` |
+
+*\*Greedy-cascade variance at `n = 50` (SE ≈ `7%`); Colab config runs `n = 100` to confirm the knee with tighter error bars.*
+
+### Key Takeaways from `v4`
+- **Anchor parity:** `thr=0.0` (`exact`: `24/50`, `share_first`: `23/50`) and `thr=1.0` (`exact`: `21/50`) reproduce `v3` No-LoRA identically.
+- **Why gating creates a narrow transition band:** Scalar `gate_alpha ≈ 0.11` for loops `2–4` compresses `rel_delta` into `~0.048–0.058` (while loop `1` sits at `~0.71`). Inside `[0.050, 0.075]`, `avg_loops` dials smoothly **`4.00 → 2.08`**.
+- **Best balanced operating point:** `thr = 0.06` (`share_first`) genuinely mixes depths (`47.6% / 17.3% / 35.2%` across loops `2/3/4`, `avg_loops = 2.88`), ties `T=4` accuracy (`46%`), runs **`+11.1%` faster**, and holds KV flat at **`21.0 MB`**.
+- **`share_first` beats `exact` at matching `avg_loops`:** Skipping `carry_over_core` copies lifts throughput at both `T=4` (`31.97` vs `30.90 tok/s`) and `avg ≈ 2.0` (`38.31` vs `37.83 tok/s`) while saving `30%` KV memory.

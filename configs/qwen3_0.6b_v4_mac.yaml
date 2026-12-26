@@ -1,0 +1,42 @@
+# Mac M3 (16 GB) - v4 Test-Time Adaptive Early Exit Sweep (No-LoRA Control)
+# Uses v2_ablation_gate_step_anchor.pt (4,104 params) because v3 showed monotonic
+# GSM8K gains across T=1..4 (42% -> 48%), giving a real accuracy-vs-compute curve.
+# To also test the LoRA checkpoint: pass --checkpoint ...lora... --run-name qwen3_0.6b_v4_lora_mac
+run_name: qwen3_0.6b_v4_nolora_mac
+seed: 42
+results_dir: results
+
+model:
+  name: Qwen/Qwen3-0.6B
+  device: auto
+  dtype: auto
+  attn_implementation: sdpa
+  cache_dir: models
+
+adaptive:
+  checkpoint: results/Qwen__Qwen3-0.6B/v2/checkpoints/v2_ablation_gate_step_anchor.pt
+  modes: [exact]
+  rule: rel_delta
+  # 0.0 = never halts (fixed T=4 reference); 1.0 = always halts at T=1 decode (fast reference).
+  # Middle thresholds straddle v2's observed late-loop rel_delta (~0.03-0.15).
+  thresholds: [0.0, 0.03, 0.05, 0.08, 0.15, 1.0]
+  min_loops: 1
+  max_loops: 4
+  halt_during_prefill: false
+  run_bench: true
+
+eval:
+  dataset_cache_dir: .hf_cache/datasets
+  save_traces: true
+  run_wikitext: false
+  run_synthetic: false
+  run_arc: false
+  run_gsm8k: true
+  gsm8k_max_samples: 50
+  gsm8k_max_new_tokens: 256
+
+bench:
+  prompt_len: 128
+  gen_len: 64
+  warmup_runs: 1
+  timed_runs: 3

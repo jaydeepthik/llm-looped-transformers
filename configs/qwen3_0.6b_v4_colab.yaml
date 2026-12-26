@@ -1,0 +1,41 @@
+# Google Colab (L4 / T4 / A100) - v4 Test-Time Adaptive Early Exit Sweep
+# Sweeps rel_delta thresholds across exact & share_first KV modes on the No-LoRA
+# Colab v2 checkpoint (4,104 params) with n=100 GSM8K samples for tighter error bars.
+# To also test LoRA: pass --checkpoint results/Qwen__Qwen3-0.6B/v2/checkpoints/v2_ablation_lora_gate_step_anchor_colab.pt --run-name qwen3_0.6b_v4_lora_colab
+run_name: qwen3_0.6b_v4_nolora_colab
+seed: 42
+results_dir: results
+
+model:
+  name: Qwen/Qwen3-0.6B
+  device: auto
+  dtype: auto
+  attn_implementation: sdpa
+  cache_dir: models
+
+adaptive:
+  checkpoint: results/Qwen__Qwen3-0.6B/v2/checkpoints/v2_ablation_gate_step_anchor_colab.pt
+  modes: [exact, share_first]
+  rule: rel_delta
+  # Includes anchors (0.0 = T=4, 1.0 = T=1 decode) and the zoomed Mac transition band [0.05..0.075].
+  thresholds: [0.0, 0.04, 0.05, 0.055, 0.06, 0.065, 0.075, 1.0]
+  min_loops: 1
+  max_loops: 4
+  halt_during_prefill: false
+  run_bench: true
+
+eval:
+  dataset_cache_dir: .hf_cache/datasets
+  save_traces: true
+  run_wikitext: false
+  run_synthetic: false
+  run_arc: false
+  run_gsm8k: true
+  gsm8k_max_samples: 100
+  gsm8k_max_new_tokens: 256
+
+bench:
+  prompt_len: 256
+  gen_len: 128
+  warmup_runs: 2
+  timed_runs: 5
