@@ -197,11 +197,11 @@ def test_looped_model_works_with_v0_evaluators() -> None:
     )
     assert ppl["perplexity"] > 1.0
 
-    # Matches benchmark_generation(..., use_cache=False) calling convention
+    # Matches benchmark_generation calling convention (both uncached and v3 cached)
     out_nocache = looped(input_ids=torch.randint(2, 60, (1, 6)), use_cache=False)
     assert out_nocache.logits.shape == (1, 6, 64)
-    with pytest.raises(NotImplementedError):
-        looped(input_ids=torch.randint(2, 60, (1, 6)), use_cache=True)
+    out_cached = looped(input_ids=torch.randint(2, 60, (1, 6)), use_cache=True)
+    assert out_cached.past_key_values is not None
 
 
 @torch.inference_mode()

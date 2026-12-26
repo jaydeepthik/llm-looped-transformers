@@ -1,0 +1,38 @@
+# Google Colab (L4 / T4 / A100) - v3 Loop-Indexed KV Cache Benchmark & GSM8K Eval
+# Benchmarks uncached vs. exact loop KV cache vs. share_first on winning v2 Colab checkpoint.
+run_name: qwen3_0.6b_v3_colab
+seed: 42
+results_dir: results
+
+model:
+  name: Qwen/Qwen3-0.6B
+  device: auto
+  dtype: auto
+  attn_implementation: sdpa
+  cache_dir: models
+
+kv_bench:
+  checkpoint: results/Qwen__Qwen3-0.6B/v2/checkpoints/qwen3_0.6b_v2_colab.pt
+  sweep_loops: [1, 2, 3, 4]
+  modes: [uncached, exact, share_first]
+  eval_modes: [exact, share_first]
+
+eval:
+  dataset_cache_dir: .hf_cache/datasets
+  save_traces: true
+  run_wikitext: true
+  wikitext_max_samples: 128
+  wikitext_seq_len: 512
+  run_synthetic: true
+  synthetic_samples_per_depth: 100
+  synthetic_depths: [1, 2, 4, 6, 8]
+  run_arc: false
+  run_gsm8k: true
+  gsm8k_max_samples: 100
+  gsm8k_max_new_tokens: 256
+
+bench:
+  prompt_len: 256
+  gen_len: 128
+  warmup_runs: 2
+  timed_runs: 5

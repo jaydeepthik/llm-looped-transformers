@@ -221,3 +221,40 @@ Aligned with Colab `v0`/`v1`: WikiText-2 (`111` chunks × `512`), ARC-C (`250` s
   - **Direction vs. magnitude nuance:** Because `prepare_input` adds `anchor_scale[t] * h_0` *additively* (`h_{t-1} + beta_t * h_0`, no norm inside `prepare_input`), positive `anchor_scales` actually **inflate** the raw L2 norm when used without `loop_gate` (`222.2 → 479.3` in `v2_ablation_anchor`, vs. `222.2 → 286.6` in `v1`). However, `RMSNorm` inside each `Qwen3DecoderLayer` and before `lm_head` divides out overall scale—so `anchor` helps by pulling the vector's **direction** back toward `h_0` (`cos4: 0.982 → 0.994`, `PPL@4: 72.0 → 48.8`). `loop_gate` is what controls **both** magnitude and direction (`norm: 222 → 227–242`, `cos4: 0.999–1.000`). *(To anchor direction without inflating norm, use a convex blend `(1 - γ) * h_{t-1} + γ * h_0`.)*
   - Note: `diagnostics.py` measures `mean_hidden_norm` at `step 0` (`prelude`) *before* `prepare_input`, and at `step 1..T` *after* `prepare_input → shared_core → apply_gate`.
 - **Overall winner:** `lora + gate + step + anchor` (`725K` params) — balanced best across both Mac and Colab. `ModAdd` still plateaus past `depth_5` (`~60–62%`); follow-up leads for `v4`/`v2.1` are `per_channel_gate: true` and per-sample balanced loss.
+
+## `v3` — Loop-Indexed KV Cache & Inference Benchmarks
+
+`src/looped_llm/modeling/kv_cache.py` introduces `LoopKVCache`, keyed by `(section, layer_idx, loop_step)`, supporting:
+- **`exact`:** independent KV buffer per core loop (`p + T × m + c` slots) — mathematically identical to uncached `v1`/`v2` (`atol=1e-5` verified in `tests/test_v3_kv_cache.py`).
+- **`share_first`:** caches core `(K, V)` on loop `t=1` and reuses a read-only view on loops `t=2..T` (`p + m + c` slots, `T×` less core KV memory).
+
+### Run `v3` Benchmarks
+```bash
+# Mac M3 (loads winning v2 checkpoint + benchmarks uncached vs exact vs share_first + GSM8K)
+uv run python scripts/run_kv_bench_v3.py --config configs/qwen3_0.6b_v3_mac.yaml
+
+# Google Colab (see also notebooks/colab_v3_kv_cache.ipynb)
+uv run python scripts/run_kv_bench_v3.py --config configs/qwen3_0.6b_v3_colab.yaml
+```
+
+### Mac M3 Results (`v2_ablation_lora_gate_step_anchor.pt`, MPS `float16`, `prompt=128`, `gen=64`)
+Aligned with Mac `v0`–`v2`: WikiText-2 (`63` chunks × `512`), Synthetic (`50`/depth across `[1, 2, 4, 6]`), GSM8K (`50` samples, `max_new_tokens=256`).
+
+| `T` | Mode | Decode `tok/s` ↑ | Speedup | Slots | KV MB | Driver MB | PPL ↓ | VarTrk ↑ | ModAdd ↑ | GSM8K (50) ↑ |
+| :-: | :--- | :---: | :---: | :-: | :-: | :-: | :-: | :-: | :-: | :-: |
+| `1` | `uncached` | `8.15` | `1.0×` | — | — | `3,805` | — | — | — | — |
+| `1` | `exact` | **`46.08`** | **`5.65×`** | `28` | `21.0` | `3,372` | `23.84` | `98.0%` | `63.0%` | `36.0%` (18/50) |
+| `1` | `share_first` | `45.60` | `5.60×` | `28` | `21.0` | `3,372` | `23.84` | `98.0%` | `63.0%` | `36.0%` (18/50) |
+| `2` | `uncached` | `7.43` | `1.0×` | — | — | `3,822` | — | — | — | — |
+| `2` | `exact` | `40.54` | **`5.46×`** | `32` | `24.0` | `3,534` | **`23.79`** | `98.0%` | `62.0%` | **`42.0%`** (21/50) |
+| `2` | `share_first` | **`41.03`** | **`5.52×`** | **`28`** | **`21.0`** | **`3,374`** | `23.82` | `98.0%` | `61.5%` | `38.0%` (19/50) |
+| `3` | `uncached` | `6.65` | `1.0×` | — | — | `3,830` | — | — | — | — |
+| `3` | `exact` | `35.85` | **`5.39×`** | `36` | `27.0` | `3,702` | `23.82` | `98.0%` | `62.0%` | `40.0%` (20/50) |
+| `3` | `share_first` | **`36.31`** | **`5.46×`** | **`28`** | **`21.0`** | **`3,374`** | `23.88` | `97.5%` | `61.5%` | `42.0%` (21/50) |
+| `4` | `uncached` | `6.04` | `1.0×` | — | — | `3,830` | — | — | — | — |
+| `4` | `exact` | `32.14` | **`5.32×`** | `40` | `30.0` | `3,870` | `23.94` | `98.0%` | `62.0%` | `38.0%` (19/50) |
+| `4` | `share_first` | **`32.72`** | **`5.42×`** | **`28`** | **`21.0`** | **`3,374`** | `24.02` | `97.5%` | `61.0%` | **`44.0%`** (22/50) |
+
+- **Speed recovery:** `exact` hits `46.08 tok/s` at `T=1` (**5.65×** vs. uncached, ~95% of native HF `v0`'s `48.65 tok/s`) and `32.14 tok/s` at `T=4` (40 effective layers), matching `v2` PPL/synthetic scores to 4 decimal places.
+- **`share_first` compression:** On gated `v2` (`cos = 0.9994`, `rel_delta = 0.047`), `share_first` holds KV cache flat at `21.0 MB` (`28` slots, **`-30%` total / `4×` core KV savings**, `-496 MB` MPS driver memory at `T=4`) and runs slightly faster (`+0.5 tok/s`) with minimal quality delta (`+0.08` PPL, `-0.5%` VarTrk, `-1.0%` ModAdd at `T=4`).
+- **`GSM8K` observation:** `v2` (`WikiText-2` + synthetic only, no math CoT data) starts below unmodified `v0` (`52.0% → 36.0%` at `T=1`), and extra loops recover part of the gap (`42.0%` `exact` at `T=2`, `44.0%` `share_first` at `T=4`).

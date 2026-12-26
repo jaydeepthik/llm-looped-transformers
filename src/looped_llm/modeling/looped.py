@@ -15,6 +15,7 @@ import torch
 import torch.nn as nn
 from transformers import PreTrainedModel
 
+from looped_llm.modeling.kv_cache import CacheMode, LoopKVCache
 from looped_llm.modeling.stabilizers import LoopStabilizers, StabilizerConfig
 
 CoreInitStrategy = Literal["middle_slice", "average_buckets"]
@@ -37,11 +38,12 @@ class LoopedConfig:
 
 @dataclass
 class LoopedOutput:
-    """Output container matching Hugging Face `.logits` convention."""
+    """Output container matching Hugging Face `.logits` and `.past_key_values` conventions."""
 
     logits: torch.Tensor
     loop_states: list[torch.Tensor] | None = None
     num_loops: int = 1
+    past_key_values: LoopKVCache | None = None
 
 
 def _build_4d_causal_mask(
@@ -50,25 +52,33 @@ def _build_4d_causal_mask(
     batch_size: int,
     dtype: torch.dtype,
     device: torch.device,
+    past_len: int = 0,
 ) -> torch.Tensor | None:
-    """Build an additive 4D causal + padding attention mask `(B, 1, L, L)`."""
+    """Build an additive 4D causal + padding attention mask `(B, 1, Q, K)`.
+
+    Supports both prefill (`past_len = 0`, `K = Q`) and KV-cached decode/chunked
+    prefill (`past_len > 0`, `K = past_len + Q`).
+    """
     if seq_len <= 1 and attention_mask is None:
         return None
 
+    total_len = past_len + seq_len
     min_val = torch.finfo(dtype).min
-    causal = torch.triu(
-        torch.full((seq_len, seq_len), min_val, dtype=dtype, device=device),
-        diagonal=1,
-    )
-    mask_4d = causal.unsqueeze(0).unsqueeze(0).expand(batch_size, 1, seq_len, seq_len).clone()
+
+    q_idx = torch.arange(past_len, total_len, device=device)[:, None]
+    k_idx = torch.arange(0, total_len, device=device)[None, :]
+    causal_blocked = k_idx > q_idx  # (Q, K): mask future keys only
+
+    mask_4d = torch.zeros((batch_size, 1, seq_len, total_len), dtype=dtype, device=device)
+    mask_4d = mask_4d.masked_fill(causal_blocked.unsqueeze(0).unsqueeze(0), min_val)
 
     if attention_mask is not None:
-        # attention_mask is (B, L) with 1 for valid tokens, 0 for padding.
-        pad_mask = (attention_mask[:, None, None, :] == 0)
+        # attention_mask has shape (B, total_len): 1 for valid tokens, 0 for padding.
+        pad_mask = attention_mask[:, None, None, :] == 0
         mask_4d = mask_4d.masked_fill(pad_mask, min_val)
-        # Keep diagonal unmasked on padded query rows so softmax never sees all -inf.
-        diag_eye = torch.eye(seq_len, dtype=torch.bool, device=device).unsqueeze(0).unsqueeze(0)
-        mask_4d = mask_4d.masked_fill(diag_eye, 0.0)
+        # Keep self-position unmasked on padded query rows so softmax never sees all -inf.
+        self_diag = (k_idx == q_idx).unsqueeze(0).unsqueeze(0)
+        mask_4d = mask_4d.masked_fill(self_diag, 0.0)
 
     return mask_4d
 
@@ -223,16 +233,22 @@ class LoopedCausalLM(nn.Module):
         position_ids: torch.Tensor,
         position_embeddings: tuple[torch.Tensor, torch.Tensor],
         cache_position: torch.Tensor,
+        kv_cache: LoopKVCache | None = None,
+        section: str = "",
+        loop_step: int = 0,
     ) -> torch.Tensor:
-        for layer in layers:
-            out = layer(
-                hidden_states,
-                attention_mask=causal_mask,
-                position_ids=position_ids,
-                position_embeddings=position_embeddings,
-                cache_position=cache_position,
-                use_cache=False,
-            )
+        use_cache = kv_cache is not None
+        for idx, layer in enumerate(layers):
+            layer_kwargs: dict[str, object] = {
+                "attention_mask": causal_mask,
+                "position_ids": position_ids,
+                "position_embeddings": position_embeddings,
+                "cache_position": cache_position,
+                "use_cache": use_cache,
+            }
+            if kv_cache is not None:
+                layer_kwargs["past_key_values"] = kv_cache.get_slot(section, idx, loop_step)
+            out = layer(hidden_states, **layer_kwargs)
             hidden_states = _extract_hidden_states(out)
         return hidden_states
 
@@ -243,38 +259,58 @@ class LoopedCausalLM(nn.Module):
         num_loops: int | None = None,
         return_loop_states: bool = False,
         use_cache: bool = False,
+        past_key_values: LoopKVCache | None = None,
+        cache_mode: CacheMode = "exact",
     ) -> LoopedOutput:
-        """Run Prelude -> Shared Core x T -> Coda without KV caching."""
-        if use_cache:
-            raise NotImplementedError("KV caching for LoopedCausalLM is implemented in v3; pass use_cache=False.")
+        """Run Prelude -> Shared Core x T -> Coda with optional loop-indexed KV caching."""
         loops = self.loop_config.num_loops if num_loops is None else num_loops
         if loops < 1:
             raise ValueError(f"num_loops must be >= 1, got {loops}.")
 
-        batch_size, seq_len = input_ids.shape
+        kv_cache: LoopKVCache | None = None
+        if use_cache or past_key_values is not None:
+            kv_cache = past_key_values if past_key_values is not None else LoopKVCache(mode=cache_mode)
+
+        past_len = kv_cache.get_seq_length() if kv_cache is not None else 0
+        batch_size, query_len = input_ids.shape
+        total_len = past_len + query_len
         device = input_ids.device
 
         hidden_states = self.embed_tokens(input_ids)
-        cache_position = torch.arange(seq_len, dtype=torch.long, device=device)
-        position_ids = _compute_position_ids(attention_mask, seq_len, batch_size, device)
+        cache_position = torch.arange(past_len, total_len, dtype=torch.long, device=device)
+        if attention_mask is None:
+            position_ids = cache_position.unsqueeze(0).expand(batch_size, -1)
+        else:
+            full_pos = _compute_position_ids(attention_mask, total_len, batch_size, device)
+            position_ids = full_pos[:, -query_len:]
+
         position_embeddings = self.rotary_emb(hidden_states, position_ids)
         causal_mask = _build_4d_causal_mask(
             attention_mask=attention_mask,
-            seq_len=seq_len,
+            seq_len=query_len,
             batch_size=batch_size,
             dtype=hidden_states.dtype,
             device=device,
+            past_len=past_len,
         )
 
         # 1. Prelude (entry layers)
         hidden_states = self._run_layers(
-            self.prelude, hidden_states, causal_mask, position_ids, position_embeddings, cache_position
+            self.prelude,
+            hidden_states,
+            causal_mask,
+            position_ids,
+            position_embeddings,
+            cache_position,
+            kv_cache=kv_cache,
+            section="prelude",
+            loop_step=0,
         )
         h_prelude = hidden_states
 
         loop_states: list[torch.Tensor] | None = [hidden_states] if return_loop_states else None
 
-        # 2. Shared Core executed T times (with optional v2 stabilizers)
+        # 2. Shared Core executed T times (with optional v2 stabilizers + loop KV cache)
         for step_idx in range(loops):
             h_prev = hidden_states
             h_in = (
@@ -289,6 +325,9 @@ class LoopedCausalLM(nn.Module):
                 position_ids,
                 position_embeddings,
                 cache_position,
+                kv_cache=kv_cache,
+                section="core",
+                loop_step=step_idx,
             )
             hidden_states = (
                 self.stabilizers.apply_gate(h_prev, h_core, step_idx)
@@ -300,12 +339,25 @@ class LoopedCausalLM(nn.Module):
 
         # 3. Coda (exit layers) + head
         hidden_states = self._run_layers(
-            self.coda, hidden_states, causal_mask, position_ids, position_embeddings, cache_position
+            self.coda,
+            hidden_states,
+            causal_mask,
+            position_ids,
+            position_embeddings,
+            cache_position,
+            kv_cache=kv_cache,
+            section="coda",
+            loop_step=0,
         )
         hidden_states = self.norm(hidden_states)
         logits = self.lm_head(hidden_states)
 
-        return LoopedOutput(logits=logits, loop_states=loop_states, num_loops=loops)
+        return LoopedOutput(
+            logits=logits,
+            loop_states=loop_states,
+            num_loops=loops,
+            past_key_values=kv_cache,
+        )
 
     @torch.inference_mode()
     def generate(
@@ -318,8 +370,10 @@ class LoopedCausalLM(nn.Module):
         num_loops: int | None = None,
         pad_token_id: int | None = None,
         eos_token_id: int | list[int] | None = None,
+        use_cache: bool = True,
+        cache_mode: CacheMode = "exact",
     ) -> torch.Tensor:
-        """Simple uncached autoregressive decoding (reference oracle for v3 KV cache)."""
+        """Autoregressive decoding with optional loop-indexed KV caching (`v3`)."""
         generated = input_ids.clone()
         cur_mask = attention_mask.clone() if attention_mask is not None else None
 
@@ -337,9 +391,23 @@ class LoopedCausalLM(nn.Module):
 
         finished = torch.zeros(generated.size(0), dtype=torch.bool, device=generated.device)
         fill_token = pad_token_id if pad_token_id is not None else (next(iter(eos_ids), 0))
+        past: LoopKVCache | None = None
 
-        for _ in range(max_new_tokens):
-            out = self.forward(generated, attention_mask=cur_mask, num_loops=num_loops)
+        for step in range(max_new_tokens):
+            if use_cache:
+                step_input = generated if step == 0 else generated[:, -1:]
+                out = self.forward(
+                    step_input,
+                    attention_mask=cur_mask,
+                    num_loops=num_loops,
+                    use_cache=True,
+                    past_key_values=past,
+                    cache_mode=cache_mode,
+                )
+                past = out.past_key_values
+            else:
+                out = self.forward(generated, attention_mask=cur_mask, num_loops=num_loops, use_cache=False)
+
             next_logits = out.logits[:, -1, :].float()
 
             if do_sample and temperature > 0.0:
